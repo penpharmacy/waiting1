@@ -81,7 +81,7 @@ th{position:sticky;top:0;background:var(--hd)}
 <script>
 (function(){
 var $=function(i){return document.getElementById(i)};
-var wb=null,rows=[],headers=[],filtered=[],parsedDates=[];
+var isCsvFile=false,wb=null,rows=[],headers=[],filtered=[],parsedDates=[];
 var drop=$('drop'),file=$('file');
 
 drop.onclick=function(){file.click()};
@@ -97,8 +97,15 @@ function load(f){
   var r=new FileReader();
   r.onload=function(e){
     try{
-      var isCsv=/\.csv$/i.test(f.name);
-      wb=isCsv?XLSX.read(new TextDecoder('utf-8').decode(new Uint8Array(e.target.result)),{type:'string',cellDates:true}):XLSX.read(e.target.result,{type:'array',cellDates:true});
+      // ไฟล์ .xls ที่จริงเป็น HTML/ข้อความ (ส่งออกจากระบบต่าง ๆ) ต้องอ่านแบบข้อความดิบเหมือน CSV
+      var head=new TextDecoder('utf-8').decode(new Uint8Array(e.target.result).subarray(0,512)).replace(/^\uFEFF/,'').trim().charAt(0);
+      var isCsv=/\.(csv|txt)$/i.test(f.name)||head==='<';
+      isCsvFile=isCsv;
+      if(isCsv){ // อ่าน CSV เป็นข้อความดิบ เพื่อไม่ให้ SheetJS แปลงวันที่เป็นเดือน/วัน (แบบสหรัฐ) เอง
+        var u8=new Uint8Array(e.target.result),txt=new TextDecoder('utf-8').decode(u8);
+        if(txt.indexOf('\uFFFD')>=0)txt=new TextDecoder('windows-874').decode(u8);
+        wb=XLSX.read(txt,{type:'string',raw:true});
+      }else wb=XLSX.read(e.target.result,{type:'array',cellDates:true});
       var sel=$('sheet');sel.innerHTML='';
       wb.SheetNames.forEach(function(n){var o=document.createElement('option');o.value=n;o.textContent=n;sel.appendChild(o)});
       $('shRow').hidden=wb.SheetNames.length<2;
@@ -113,6 +120,7 @@ $('sheet').onchange=useSheet;
 function useSheet(){
   var ws=wb.Sheets[$('sheet').value];
   rows=XLSX.utils.sheet_to_json(ws,{defval:'',raw:true});
+  if(isCsvFile)rows.forEach(function(r){for(var k in r){var v=r[k];if(typeof v==='string'&&/^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(v))r[k]=Number(v)}});
   if(!rows.length){setMsg($('fmsg'),'ชีตนี้ไม่มีข้อมูล',true);$('step2').hidden=true;$('step3').hidden=true;return}
   headers=Object.keys(rows[0]);
   var sel=$('col');sel.innerHTML='';
@@ -129,11 +137,7 @@ function useSheet(){
 }
 
 function toDate(v){
-  if(v instanceof Date)return isNaN(v)?null:fixYear(v);
-  if(typeof v==='number'){ // Excel serial
-    if(v>20000&&v<80000){var d=new Date(Math.round((v-25569)*86400000));return new Date(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate(),d.getUTCHours(),d.getUTCMinutes(),d.getUTCSeconds())}
-    return null;
-  }
+  if(v instanceof Date){if(isNaN(v))return null;return fixYear(new Date(Math.round(v.getTime()/60000)*60000))}
   if(typeof v!=='string'||!v.trim())return null;
   var s=v.trim(),m;
   if(m=s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})(?:[ T](\d{1,2}):(\d{2}))?/)){
@@ -148,6 +152,9 @@ function fixYear(d){ // ปี พ.ศ. -> ค.ศ.
   if(d.getFullYear()>2400){d=new Date(d.getTime());d.setFullYear(d.getFullYear()-543)}
   return d;
 }
+function range(ds){var mn=ds[0],mx=ds[0];for(var i=1;i<ds.length;i++){if(ds[i]<mn)mn=ds[i];if(ds[i]>mx)mx=ds[i]}return [mn,mx]}
+function thai(d){return pad(d.getDate())+'/'+pad(d.getMonth()+1)+'/'+(d.getFullYear()+543)}
+function thaiStr(s){var p=s.split('-');return p[2]+'/'+p[1]+'/'+(+p[0]+543)}
 function pad(n){return String(n).padStart(2,'0')}
 function ymd(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())}
 
@@ -160,7 +167,7 @@ function colChanged(initial){
     $('from').value='';$('to').value='';
   }else{
     setMsg($('emsg'),'');
-    var mn=new Date(Math.min.apply(null,ds)),mx=new Date(Math.max.apply(null,ds));
+    var rg=range(ds),mn=rg[0],mx=rg[1];
     $('from').min=$('to').min=ymd(mn);$('from').max=$('to').max=ymd(mx);
     if(initial||true){$('from').value=ymd(mn);$('to').value=ymd(mx)}
   }
@@ -179,7 +186,9 @@ function apply(){
     if(td&&d>td)return;
     filtered.push({r:r,d:d});
   });
-  $('stat').innerHTML='พบ <b>'+filtered.length.toLocaleString()+'</b> จาก '+rows.length.toLocaleString()+' แถว'+(skipped?' (ข้าม '+skipped+' แถวที่ไม่มีวันที่)':'');
+  var ds=parsedDates.filter(Boolean),info='';
+  if(ds.length){var r2=range(ds);info='<br>ช่วงข้อมูลในไฟล์: '+thai(r2[0])+' – '+thai(r2[1])+' (พ.ศ.)'+(f&&t?' · ช่วงที่เลือก: '+thaiStr(f)+' – '+thaiStr(t):'')}
+  $('stat').innerHTML='พบ <b>'+filtered.length.toLocaleString()+'</b> จาก '+rows.length.toLocaleString()+' แถว'+(skipped?' (ข้าม '+skipped+' แถวที่ไม่มีวันที่)':'')+info;
   $('exp').disabled=!filtered.length;
   renderTable();
 }
